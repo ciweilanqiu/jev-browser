@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { describe } from 'node:test';
 import { normalizeURLForCache } from '../dist/cache-key.js';
+import { BrowserError } from '../dist/errors.js';
 import { JsonFileDecisionCache, JsonFileTrajectoryStore } from '../dist/node-stores.js';
 import { redactSecrets, redactString } from '../dist/redact.js';
 import { policyDenies } from '../dist/redirect-guard.js';
@@ -16,7 +17,9 @@ import {
   matchesAllowedDomain,
 } from '../dist/safety-policy.js';
 import { SqliteDecisionCache, SqliteTrajectoryStore } from '../dist/sqlite-store.js';
+import { reportStdioError } from '../dist/stdio.js';
 import { extractTrajectory } from '../dist/trajectory.js';
+import { validateEndpointURL } from '../dist/url-policy.js';
 
 describe('Security & fail-closed invariant rails', () => {
   test('SafetyPolicy fails closed on disallowed origins, uppercase schemes, userinfo tricks, and dangerous schemes', () => {
@@ -77,6 +80,9 @@ describe('Security & fail-closed invariant rails', () => {
     const secrets = [
       'Bearer eyJhbGciOiJIUzI1NiJ9.abcdef123456.sig789012345',
       'bearer lower_case_bearer_token_123456',
+      'Authorization: Token drf_secret_token_987654321',
+      'authorization: token lower_token_value_123456',
+      'Proxy-Authorization: Token proxy_tok_12345678',
       'Basic dXNlcjpwYXNzMTIzNDU2',
       'basic YWRtaW46c2VjcmV0==',
       'sk-proj-abc123DEF456ghi789JKL012',
@@ -100,19 +106,22 @@ describe('Security & fail-closed invariant rails', () => {
       assert.equal(redactString(out), out, 'redactString must be idempotent');
     }
 
-    const urlWithCreds = 'https://alice:superpass123@api.example.test/v1/items?api_key=k1&apikey=k2&access_token=t1&auth_token=t2&token=t3&secret=s1&password=p1&passwd=p2&client_secret=cs1&session_id=sid1&sig=sg1&signature=sg2&x-api-key=xk1&tab=main';
+    const urlWithCreds = 'https://alice:superpass123@api.example.test/v1/items?api_key=k1&apikey=k2&access_token=t1&id_token=idt1&refresh_token=rft1&auth_token=t2&token=t3&secret=s1&password=p1&passwd=p2&client_secret=cs1&session_id=sid1&sig=sg1&signature=sg2&x-api-key=xk1&tab=main#access_token=ft1&id_token=fid1&refresh_token=frf1&state=ok';
     const redactedUrl = redactString(urlWithCreds);
-    for (const leaked of ['alice:superpass123', '=k1', '=k2', '=t1', '=t2', '=t3', '=s1', '=p1', '=p2', '=cs1', '=sid1', '=sg1', '=sg2', '=xk1']) {
+    for (const leaked of ['alice:superpass123', '=k1', '=k2', '=t1', '=idt1', '=rft1', '=t2', '=t3', '=s1', '=p1', '=p2', '=cs1', '=sid1', '=sg1', '=sg2', '=xk1', '=ft1', '=fid1', '=frf1']) {
       assert.equal(redactedUrl.includes(leaked), false, `URL secret leaked: ${leaked} in ${redactedUrl}`);
     }
     assert.ok(redactedUrl.includes('tab=main'));
+    assert.ok(redactedUrl.includes('state=ok'));
+    assert.equal(redactString('Token verification succeeded'), 'Token verification succeeded');
     assert.equal(redactString(redactedUrl), redactedUrl, 'URL redaction must be idempotent');
 
     const sensitiveKeys = [
       'authorization', 'Authorization', 'proxy-authorization', 'cookie', 'set-cookie',
       'x-api-key', 'api_key', 'apiKey', 'password', 'passwd', 'secret',
-      'client_secret', 'clientSecret', 'access_token', 'accessToken',
-      'refresh_token', 'refreshToken', 'private_key', 'privateKey',
+      'client_secret', 'clientSecret', 'token', 'session_token', 'sessionToken',
+      'id_token', 'idToken', 'auth_token', 'authToken', 'x_csrf_token', 'xCsrfToken', 'x-csrf-token',
+      'access_token', 'accessToken', 'refresh_token', 'refreshToken', 'private_key', 'privateKey',
     ];
     const obj = { benign: 'keep-me', 'set-cookie': ['sid=abc123; HttpOnly'] };
     for (const k of sensitiveKeys) {
@@ -450,6 +459,70 @@ describe('Security & fail-closed invariant rails', () => {
     assert.equal(policyDenies(redirectPolicy, { url: 'https://cdn.example.net/app.css', method: 'GET', isNavigation: false }), undefined);
     assert.ok(evaluateSafetyPolicy(strictPolicy, { url: 'https://cdn.example.net/app.css', isNavigation: false }));
     assert.equal(evaluateSafetyPolicy({ allowedOrigins: ['127.0.0.1'] }, { url: 'http://127.0.0.1:3000/api', isNavigation: false }), undefined);
+  });
+
+  test('ws: and wss: URLs enforce scheme mapping, ports, private-host SSRF, and blockedUrlPatterns while navigation/endpoint stay HTTP(S)-only', () => {
+    assert.equal(matchesAllowedDomain('wss://app.example/socket', ['https://app.example']), true);
+    assert.equal(matchesAllowedDomain('wss://app.example:443/socket', ['https://app.example']), true);
+    assert.equal(matchesAllowedDomain('ws://app.example/socket', ['https://app.example']), false);
+    assert.equal(matchesAllowedDomain('wss://app.example:8443/socket', ['https://app.example']), false);
+    assert.equal(matchesAllowedDomain('ws://127.0.0.1:8080/ws', ['http://127.0.0.1:8080']), true);
+    assert.equal(matchesAllowedDomain('wss://127.0.0.1:8080/ws', ['http://127.0.0.1:8080']), false);
+    assert.equal(matchesAllowedDomain('ws://127.0.0.1:9999/ws', ['http://127.0.0.1:8080']), false);
+    assert.equal(matchesAllowedDomain('ws://app.example:9000/ws', ['app.example']), true);
+
+    const policy = {
+      allowedDomains: ['https://app.example'],
+      safetyPolicy: { blockedUrlPatterns: ['*checkout*'] },
+    };
+    assert.equal(policyDenies(policy, { url: 'wss://app.example/live', method: 'GET', isNavigation: false }), undefined);
+    assert.ok(policyDenies(policy, { url: 'ws://127.0.0.1:8080/ws', method: 'GET', isNavigation: false }));
+    assert.ok(policyDenies(policy, { url: 'ws://[::1]:8080/ws', method: 'GET', isNavigation: false }));
+    assert.ok(policyDenies(policy, { url: 'wss://metadata.google.internal/ws', method: 'GET', isNavigation: false }));
+    assert.ok(policyDenies(policy, { url: 'wss://app.example/checkout/ws', method: 'GET', isNavigation: false }));
+    assert.ok(policyDenies(policy, { url: 'wss://app.example/%63heckout/ws', method: 'GET', isNavigation: false }));
+    assert.ok(
+      policyDenies(
+        { allowedDomains: ['https://app.example'], safetyPolicy: { enforceSubresourceOrigins: true } },
+        { url: 'ws://app.example/live', method: 'GET', isNavigation: false },
+      ),
+    );
+    // Navigation and model endpoint validation remain strictly HTTP(S)-only.
+    assert.ok(policyDenies(policy, { url: 'wss://app.example/live', method: 'GET', isNavigation: true }));
+    assert.throws(() => validateEndpointURL('wss://app.example'), /HTTP\(S\)/);
+  });
+
+  test('reportStdioError writes a single redacted JSON line to stderr and masks Bearer tokens, API keys, and URL credentials', () => {
+    const bearer = 'Bearer secret_bearer_token_9876543210';
+    const openaiKey = 'sk-proj-abc123DEF456ghi789JKL012';
+    const googleKey = 'AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe';
+    const jwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U';
+    const err = new BrowserError(
+      'OPERATION_FAILED',
+      `Transport error with ${bearer}, ${openaiKey}, ${googleKey}, ${jwt}, https://alice:superpass@example.test/?token=tok123`,
+    );
+    const chunks = [];
+    const originalWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = chunk => {
+      chunks.push(String(chunk));
+      return true;
+    };
+    try {
+      reportStdioError(err);
+    } finally {
+      process.stderr.write = originalWrite;
+    }
+    const output = chunks.join('');
+    assert.ok(output.endsWith('\n'), 'reportStdioError must write a newline-terminated JSON line');
+    assert.equal(output.trim().split('\n').length, 1, 'reportStdioError must emit a single JSON line');
+    for (const leaked of ['secret_bearer_token_9876543210', openaiKey, googleKey, jwt, 'alice:superpass', 'tok123']) {
+      assert.equal(output.includes(leaked), false, `reportStdioError leaked secret: ${leaked}`);
+    }
+    const parsed = JSON.parse(output);
+    assert.equal(parsed.code, 'OPERATION_FAILED');
+    assert.ok(parsed.message.includes('Bearer [REDACTED]'));
+    assert.ok(parsed.message.includes('[REDACTED_API_KEY]'));
+    assert.ok(parsed.message.includes('[REDACTED_JWT]'));
   });
 
 });

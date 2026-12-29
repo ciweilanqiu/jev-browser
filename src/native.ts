@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { ElementHandle, Locator, Route } from 'playwright-core';
+import type { ElementHandle, Frame, Locator, Page, Route } from 'playwright-core';
 import { BrowserError } from './errors.js';
+import { clickOrActivateHiddenCheckable, setCheckedOrActivateHiddenCheckable } from './checkable-activation.js';
+import { normalizeEditableText } from './editable-text.js';
 import { publicURL } from './observation.js';
 import { BrowserEvents } from './browser-events.js';
 import type { ParsedNativeCommand } from './native-schemas.js';
@@ -24,6 +26,79 @@ async function poll(read: () => Promise<unknown>, expected: unknown, timeoutMs: 
     } finally { race.abort(); }
   }
 }
+const detachedFrameError = /Frame (?:was|has been) detached|Execution context was destroyed/;
+
+function attachedFrames(page: Page): Frame[] {
+  return page.frames().filter(frame => !frame.isDetached());
+}
+
+async function waitForCondition(
+  check: () => Promise<boolean>,
+  deadline: number,
+  signal: AbortSignal,
+): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted();
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) {
+      throw new BrowserError('TIMEOUT', 'The wait condition was not met before the timeout.', {
+        retryable: true,
+        cause: new Error('wait_for timeout exceeded'),
+      });
+    }
+    const race = new AbortController();
+    let matched: boolean | typeof expired;
+    try {
+      matched = await Promise.race([
+        check(),
+        delay(remaining, expired, { signal: AbortSignal.any([signal, race.signal]) }),
+      ]);
+    } finally {
+      race.abort();
+    }
+    if (matched === true) return;
+    if (matched === expired) {
+      throw new BrowserError('TIMEOUT', 'The wait condition was not met before the timeout.', {
+        retryable: true,
+        cause: new Error('wait_for timeout exceeded'),
+      });
+    }
+    const left = deadline - performance.now();
+    if (left <= 0) {
+      throw new BrowserError('TIMEOUT', 'The wait condition was not met before the timeout.', {
+        retryable: true,
+        cause: new Error('wait_for timeout exceeded'),
+      });
+    }
+    const interval = [50, 100, 150][attempt] ?? 250;
+    await delay(Math.min(interval, left), undefined, { signal });
+  }
+}
+
+async function frameHasVisibleText(frame: Frame, text: string): Promise<boolean> {
+  if (frame.isDetached()) return false;
+  try {
+    return await frame.getByText(text, { exact: false }).first().isVisible();
+  } catch (error) {
+    if (frame.isDetached() || (error instanceof Error && detachedFrameError.test(error.message))) return false;
+    throw error;
+  }
+}
+
+async function frameMatchesTarget(frame: Frame, selector: string, state: 'attached' | 'detached' | 'visible' | 'hidden'): Promise<boolean> {
+  if (frame.isDetached()) return false;
+  try {
+    const locator = frame.locator(selector);
+    const count = await locator.count();
+    if (state === 'attached' || state === 'detached') return count > 0;
+    if (count === 0) return false;
+    return await locator.first().isVisible();
+  } catch (error) {
+    if (frame.isDetached() || (error instanceof Error && detachedFrameError.test(error.message))) return false;
+    throw error;
+  }
+}
+
 const TEMPORAL_INPUT_TYPES = new Set(['date', 'time', 'datetime-local', 'month', 'week']);
 
 /** Normalize common date/time formatting variations to HTML5 input value format. */
@@ -54,11 +129,12 @@ export function normalizeTemporalInput(inputType: string, raw: string): string {
   return raw;
 }
 
-/** Reliably clear and overwrite text and pre-filled HTML5 date/time inputs, firing input/change events when needed. */
+/** Reliably clear and overwrite text, rich-text contenteditable, and pre-filled HTML5 date/time inputs, firing input/change events when needed. */
 async function fillRobust(target: Locator | ElementHandle<Element>, rawText: string, time: { timeout: number; signal: AbortSignal }): Promise<void> {
   const readMeta = (el: Element) => {
     if (el instanceof HTMLInputElement) return { tag: 'input' as const, type: el.type.toLowerCase(), value: el.value };
     if (el instanceof HTMLTextAreaElement) return { tag: 'textarea' as const, type: '', value: el.value };
+    if (el instanceof HTMLElement && el.isContentEditable) return { tag: 'contenteditable' as const, type: '', value: el.innerText };
     return { tag: 'other' as const, type: '', value: '' };
   };
   const meta = await ('count' in target ? (target as Locator).evaluate(readMeta) : (target as ElementHandle<Element>).evaluate(readMeta))
@@ -88,7 +164,78 @@ async function fillRobust(target: Locator | ElementHandle<Element>, rawText: str
       if ('count' in target) await (target as Locator).evaluate(forceSet, value);
       else await (target as ElementHandle<Element>).evaluate(forceSet, value);
     }
+  } else if (meta.tag === 'contenteditable') {
+    const readEditable = (el: Element) => (el as HTMLElement).innerText;
+    const evalTarget = <R>(fn: (el: Element, arg: string) => R, arg: string) =>
+      'count' in target ? (target as Locator).evaluate(fn, arg) : (target as ElementHandle<Element>).evaluate(fn, arg);
+    const after = await ('count' in target ? (target as Locator).evaluate(readEditable) : (target as ElementHandle<Element>).evaluate(readEditable)).catch(() => value);
+    if (normalizeEditableText(after) !== normalizeEditableText(value)) {
+      const replaceEditable = (el: Element, next: string) => {
+        const host = el as HTMLElement;
+        const doc = host.ownerDocument;
+        const win = doc.defaultView;
+        host.focus();
+        const sel = win?.getSelection();
+        if (sel) {
+          const range = doc.createRange();
+          range.selectNodeContents(host);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        doc.execCommand?.('delete', false);
+        if (next) doc.execCommand?.('insertText', false, next);
+        return host.innerText;
+      };
+      const afterExec = await evalTarget(replaceEditable, value).catch(() => after);
+      if (normalizeEditableText(afterExec) !== normalizeEditableText(value)) {
+        const forceEditable = (el: Element, next: string) => {
+          const host = el as HTMLElement;
+          host.focus();
+          host.textContent = next;
+          const event = typeof InputEvent === 'function'
+            ? new InputEvent('input', { bubbles: true, inputType: next ? 'insertText' : 'deleteContentBackward', data: next || null })
+            : new Event('input', { bubbles: true });
+          host.dispatchEvent(event);
+        };
+        await evalTarget(forceEditable, value);
+      }
+    }
   }
+}
+
+/** Read element value for native assert, supporting contenteditable hosts with normalized text. */
+async function readNativeValue(target: Locator | ElementHandle<Element>): Promise<string> {
+  const readEditable = (el: Element) =>
+    el instanceof HTMLElement && el.isContentEditable
+      ? { editable: true as const, text: el.innerText }
+      : { editable: false as const, text: '' };
+  const probe = await ('count' in target ? (target as Locator).evaluate(readEditable) : (target as ElementHandle<Element>).evaluate(readEditable));
+  if (probe.editable) return normalizeEditableText(probe.text);
+  return target.inputValue();
+}
+
+/** Detect whether target resolves to a connected, enabled file input or its label without waiting for attachment. */
+async function isDirectFileChooserTarget(target: Locator | ElementHandle<Element>): Promise<boolean> {
+  if ('count' in target) {
+    return (target as Locator).evaluateAll(elements => {
+      if (elements.length !== 1) return false;
+      const el = elements[0]!;
+      const control = el instanceof HTMLLabelElement ? el.control : (el.closest('label')?.control ?? el);
+      return el.isConnected
+        && control instanceof HTMLInputElement
+        && control.type.toLowerCase() === 'file'
+        && control.isConnected
+        && !control.matches(':disabled');
+    }).catch(() => false);
+  }
+  return (target as ElementHandle<Element>).evaluate(el => {
+    const control = el instanceof HTMLLabelElement ? el.control : (el.closest('label')?.control ?? el);
+    return el.isConnected
+      && control instanceof HTMLInputElement
+      && control.type.toLowerCase() === 'file'
+      && control.isConnected
+      && !control.matches(':disabled');
+  }).catch(() => false);
 }
 
 export class NativeBrowser extends BrowserEvents {
@@ -96,11 +243,21 @@ export class NativeBrowser extends BrowserEvents {
     const time = { timeout: op.timeoutMs, signal: op.signal }; op.signal.throwIfAborted();
     return this.action(async () => {
       switch (c.command) {
-        case 'click': await target.click({ ...time, button: c.button, clickCount: c.doubleClick ? 2 : 1, modifiers: c.modifiers }); break;
+        case 'click': {
+          const direct = (!c.button || c.button === 'left') && await isDirectFileChooserTarget(target);
+          await clickOrActivateHiddenCheckable(target, { ...time, button: c.button, clickCount: c.doubleClick ? 2 : 1, modifiers: c.modifiers });
+          this.noteChooserTrigger(direct);
+          break;
+        }
         case 'hover': await target.hover(time); break;
         case 'type': if (c.slowly) { await target.fill('',time); await target.type(c.text,{...time,delay:30}); } else await fillRobust(target,c.text,time); if(c.submit)await target.press('Enter',time); break;
-        case 'press_key': await target.press(c.key,time); break;
-        case 'check': await target.setChecked(c.checked,time); break;
+        case 'press_key': {
+          const direct = await isDirectFileChooserTarget(target);
+          await target.press(c.key,time);
+          this.noteChooserTrigger(direct);
+          break;
+        }
+        case 'check': await setCheckedOrActivateHiddenCheckable(target,c.checked,time); break;
         case 'select_option': await target.selectOption(c.indices ? c.indices.map(index=>({index})) : c.by==='label' ? c.values!.map(label=>({label})) : c.by==='value' ? c.values!.map(value=>({value})) : c.values!,time); break;
         default: throw new BrowserError('INVALID_ARGUMENT','This command is not an element primitive.');
       }
@@ -116,7 +273,7 @@ export class NativeBrowser extends BrowserEvents {
       case 'reload': await page.reload({ ...time, waitUntil: 'domcontentloaded' }); return { url: publicURL(page.url()) };
       case 'click': case 'hover': case 'type': case 'check': case 'select_option':
         return this.executeResolved(c,await this.target(c),op);
-      case 'press_key': return c.target || c.ref ? this.executeResolved(c,await this.target(c),op) : this.action(()=>page.keyboard.press(c.key));
+      case 'press_key': return c.target || c.ref ? this.executeResolved(c,await this.target(c),op) : this.action(async () => { await page.keyboard.press(c.key); this.noteChooserTrigger(false); });
       case 'fill_form': {
         // Resolve all targets first. A missing/expired reference must not partially fill the form.
         const fields = await Promise.all(c.fields.map(async field => {
@@ -127,7 +284,7 @@ export class NativeBrowser extends BrowserEvents {
         return this.action(async () => {
           for (const { field, target } of fields) {
             op.signal.throwIfAborted();
-            if (field.type === 'checkbox' || field.type === 'radio') { if (typeof field.value !== 'boolean') throw new BrowserError('INVALID_ARGUMENT', 'Checkbox/radio values must be boolean.'); await target.setChecked(field.value, time); }
+            if (field.type === 'checkbox' || field.type === 'radio') { if (typeof field.value !== 'boolean') throw new BrowserError('INVALID_ARGUMENT', 'Checkbox/radio values must be boolean.'); await setCheckedOrActivateHiddenCheckable(target, field.value, time); }
             else if (field.type === 'combobox') { if (typeof field.value === 'boolean') throw new BrowserError('INVALID_ARGUMENT', 'Combobox values must be strings.'); await target.selectOption(field.value, time); }
             else { if (typeof field.value !== 'string') throw new BrowserError('INVALID_ARGUMENT', 'Text values must be strings.'); await fillRobust(target, field.value, time); }
           }
@@ -138,15 +295,53 @@ export class NativeBrowser extends BrowserEvents {
         return this.action(async () => { await a.hover(time); await page.mouse.down(); try { await b.hover(time); } finally { await page.mouse.up(); } });
       }
       case 'wait_for': {
+        const deadline = performance.now() + op.timeoutMs;
+        const remaining = () => Math.max(1, Math.ceil(deadline - performance.now()));
         if (c.time !== undefined) await delay(c.time * 1000, undefined, { signal: op.signal });
-        if (c.text !== undefined) await page.getByText(c.text, { exact: false }).first().waitFor({ ...time, state: 'visible' });
-        if (c.textGone !== undefined) await page.getByText(c.textGone, { exact: false }).first().waitFor({ ...time, state: 'hidden' });
-        if (c.target !== undefined) await page.locator(c.target).waitFor({ ...time, state: c.state ?? 'visible' });
+        if (c.frame !== undefined) {
+          const frame = page.frames()[c.frame];
+          if (!frame || frame.isDetached()) throw new BrowserError('INVALID_ARGUMENT', 'Frame index is not present.');
+          if (c.text !== undefined) await frame.getByText(c.text, { exact: false }).first().waitFor({ timeout: remaining(), signal: op.signal, state: 'visible' });
+          if (c.textGone !== undefined) await frame.getByText(c.textGone, { exact: false }).first().waitFor({ timeout: remaining(), signal: op.signal, state: 'hidden' });
+          if (c.target !== undefined) await frame.locator(c.target).waitFor({ timeout: remaining(), signal: op.signal, state: c.state ?? 'visible' });
+          return { status: 'complete', reason: 'verified' };
+        }
+        if (c.text !== undefined) {
+          const text = c.text;
+          await waitForCondition(async () => {
+            for (const frame of attachedFrames(page)) {
+              if (await frameHasVisibleText(frame, text)) return true;
+            }
+            return false;
+          }, deadline, op.signal);
+        }
+        if (c.textGone !== undefined) {
+          const textGone = c.textGone;
+          await waitForCondition(async () => {
+            for (const frame of attachedFrames(page)) {
+              if (await frameHasVisibleText(frame, textGone)) return false;
+            }
+            return true;
+          }, deadline, op.signal);
+        }
+        if (c.target !== undefined) {
+          const selector = c.target;
+          const state = c.state ?? 'visible';
+          const wantPresent = state === 'visible' || state === 'attached';
+          await waitForCondition(async () => {
+            for (const frame of attachedFrames(page)) {
+              const matched = await frameMatchesTarget(frame, selector, state);
+              if (wantPresent && matched) return true;
+              if (!wantPresent && matched) return false;
+            }
+            return !wantPresent;
+          }, deadline, op.signal);
+        }
         return { status: 'complete', reason: 'verified' };
       }
       case 'tabs': {
         const pages = this.context.pages();
-        if (c.action === 'new') { const url = c.url ? await this.host.validateURL(c.url) : undefined; const created = await this.context.newPage(); await this.host.select(created); if (url) await created.goto(url, { ...time, waitUntil: 'domcontentloaded' }); }
+        if (c.action === 'new') { const url = c.url !== undefined ? await this.host.validateURL(c.url) : undefined; const created = await this.context.newPage(); await this.host.select(created); if (url !== undefined) await created.goto(url, { ...time, waitUntil: 'domcontentloaded' }); }
         if (c.action === 'select') { const selected = pages[c.index!]; if (!selected) throw new BrowserError('INVALID_ARGUMENT', 'Tab index is not present.'); await this.host.select(selected); }
         if (c.action === 'close') { const selected = c.index === undefined ? page : pages[c.index]; if (!selected) throw new BrowserError('INVALID_ARGUMENT', 'Tab index is not present.'); if (selected === page) { const replacement = pages.find(p => p !== selected) ?? await this.context.newPage(); await this.host.select(replacement); } await selected.close(); }
         return { tabs: await Promise.all(this.context.pages().map(async (p, index) => ({ index, pageId: this.pageId(p), selected: p === this.host.page(), url: publicURL(p.url()), title: await p.title() }))) };
@@ -180,7 +375,6 @@ export class NativeBrowser extends BrowserEvents {
       case 'network_requests': return { requests: this.scoped(this.requests, c.allTabs, c.clear) };
       case 'evaluate': {
         if (!this.config.allowEvaluate) throw new BrowserError('CAPABILITY_DISABLED', 'Page evaluation requires allowEvaluate / --caps evaluate.');
-        if (c.target || c.ref) throw new BrowserError('INVALID_ARGUMENT', 'Evaluation accepts a page function. Use a selector inside that function, or the SDK Page for element callbacks.');
         // This expression is evaluated by Playwright in the page, never as Node code.
         const value = await page.evaluate(`(${c.function})(${JSON.stringify(c.arg ?? null)})`);
         return { value: value ?? null };
@@ -219,7 +413,20 @@ export class NativeBrowser extends BrowserEvents {
       }
       case 'mouse': {
         if (c.action === 'move') await page.mouse.move(c.x!, c.y!);
-        if (c.action === 'click') return this.action(() => page.mouse.click(c.x!, c.y!, { button: c.button }));
+        if (c.action === 'click') return this.action(async () => {
+          const direct = (!c.button || c.button === 'left') && await page.evaluate(({ x, y }) => {
+            const el = document.elementFromPoint(x, y);
+            if (!el) return false;
+            const control = el instanceof HTMLLabelElement ? el.control : (el.closest('label')?.control ?? el);
+            return el.isConnected
+              && control instanceof HTMLInputElement
+              && control.type.toLowerCase() === 'file'
+              && control.isConnected
+              && !control.matches(':disabled');
+          }, { x: c.x!, y: c.y! }).catch(() => false);
+          await page.mouse.click(c.x!, c.y!, { button: c.button });
+          this.noteChooserTrigger(direct);
+        });
         if (c.action === 'down') await page.mouse.down({ button: c.button });
         if (c.action === 'up') await page.mouse.up({ button: c.button });
         if (c.action === 'wheel') await page.mouse.wheel(c.deltaX ?? 0, c.deltaY ?? 0);
@@ -233,7 +440,7 @@ export class NativeBrowser extends BrowserEvents {
             case 'url': return page.url(); case 'title': return page.title();
             case 'visible': return t!.isVisible(); case 'hidden': return !(await t!.isVisible());
             case 'enabled': return t!.isEnabled(); case 'checked': return t!.isChecked();
-            case 'text': return t!.textContent(); case 'value': return t!.inputValue();
+            case 'text': return t!.textContent(); case 'value': return readNativeValue(t!);
             case 'count': return 'count' in t! ? (t as Locator).count() : (await (t as ElementHandle<Element>).evaluate(e => e.isConnected)) ? 1 : 0;
           }
         };

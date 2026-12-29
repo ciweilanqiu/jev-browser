@@ -8,7 +8,7 @@ import { ChatCompletionsImageUnderstanding } from '../dist/image-understanding.j
 import { NativeBrowser } from '../dist/native.js';
 import { OpenAIDecisionEngine } from '../dist/openai-decision.js';
 import { SystemOneScreenJudge, } from '../dist/screen-judge.js';
-import { formatTraceFailure, replayTrace, sanitizeFailure } from '../dist/trace.js';
+import { ActorSessionPool, formatTraceFailure, replayTrace, sanitizeFailure } from '../dist/trace.js';
 
 describe('Client endpoint, trace redaction, and secret encapsulation rails', () => {
   test('all model and judge clients reject URL credentials, queries, and fragments and enforce redirect: error', async () => {
@@ -296,18 +296,23 @@ describe('Client endpoint, trace redaction, and secret encapsulation rails', () 
     assertZeroCanaryLeak(openai, 'OpenAIDecisionEngine');
 
     // 6. JevDecisionEngine (#clientConfig, #clientPromise hidden both before and after decide())
+    let jevSeenHeader;
     const jev = new JevDecisionEngine({
       baseURL: canaries.baseURL,
       apiKey: canaries.apiKey,
-      fetch: async () =>
-        Response.json({
+      headers: { 'x-auth': canaries.headerVal },
+      fetch: async (_u, init) => {
+        jevSeenHeader = new Headers(init?.headers).get('x-auth');
+        return Response.json({
           model: 'm',
           answers: { q: { choice: 'a', confidence: 0.9 } },
           usage: { input_tokens: 1, output_tokens: 1 },
-        }),
+        });
+      },
     });
     assertZeroCanaryLeak(jev, 'JevDecisionEngine (before decide)');
     await jev.decide({ state: { s: 1 }, questions: { q: { type: 'choice', criteria: { a: 'A' } } } });
+    assert.equal(jevSeenHeader, canaries.headerVal);
     assertZeroCanaryLeak(jev, 'JevDecisionEngine (after decide)');
 
     // 7. SystemOneScreenJudge (#apiKey, #url hidden)
@@ -325,9 +330,142 @@ describe('Client endpoint, trace redaction, and secret encapsulation rails', () 
       apiKey: canaries.visionKey,
     });
     assertZeroCanaryLeak(vision, 'ChatCompletionsImageUnderstanding');
+
+    // 9. ActorSessionPool across all four modes (single, shared-context, isolated-context, fixed)
+    const makeStubContext = () => {
+      const ctx = {
+        pages: () => [],
+        on: () => {},
+        off: () => {},
+        browser: () => null,
+        tracing: { stop: async () => {} },
+        close: async () => {},
+        newPage: async () => ({
+          context: () => ctx,
+          url: () => 'about:blank',
+          isClosed: () => false,
+          on: () => {},
+          off: () => {},
+          close: async () => {},
+        }),
+      };
+      return ctx;
+    };
+
+    const poolBrowserOptions = {
+      apiKey: canaries.apiKey,
+      headers: { authorization: `Bearer ${canaries.headerVal}` },
+      baseURL: canaries.baseURL,
+      vision: { baseURL: canaries.visionHost, model: 'vision-m', apiKey: canaries.visionKey },
+      judge: { baseURL: canaries.judgeHost, model: 'judge-m', apiKey: canaries.judgeKey },
+    };
+    const poolActorOptions = {
+      alice: {
+        apiKey: canaries.apiKey,
+        headers: { 'x-actor-auth': canaries.headerVal },
+        baseURL: canaries.baseURL,
+      },
+      bob: {
+        apiKey: canaries.visionKey,
+        headers: { 'x-bob-auth': canaries.cdpHeaderVal },
+      },
+    };
+    const poolContextOptions = {
+      extraHTTPHeaders: { 'x-extra-auth': canaries.extraHeaderVal },
+      httpCredentials: { username: 'canary-user', password: canaries.httpPassword },
+      storageState: {
+        cookies: [{ name: 'sid', value: canaries.cookieVal, domain: 'example.com', path: '/', expires: -1, httpOnly: true, secure: true, sameSite: 'Lax' }],
+        origins: [],
+      },
+    };
+    const poolActorContextOptions = {
+      bob: {
+        extraHTTPHeaders: { 'x-bob-extra': canaries.extraHeaderVal },
+        httpCredentials: { username: 'bob-user', password: canaries.httpPassword },
+      },
+    };
+
+    // 9a. single mode
+    const singlePool = new ActorSessionPool({
+      mode: 'single',
+      page: makeStubPage(),
+      browserOptions: poolBrowserOptions,
+    });
+    assertZeroCanaryLeak(singlePool, 'ActorSessionPool (single)');
+    assertZeroCanaryLeak(singlePool.get().browser, 'ActorSessionPool (single) -> browser');
+    await singlePool.close();
+
+    // 9b. shared-context mode (before & after dynamic acquire + caller mutation isolation)
+    const sharedCtx = makeStubContext();
+    const mutableSharedBrowserOpts = { ...poolBrowserOptions, headers: { ...poolBrowserOptions.headers } };
+    const mutableSharedActorOpts = { alice: { ...poolActorOptions.alice, headers: { ...poolActorOptions.alice.headers } } };
+    const sharedPool = new ActorSessionPool({
+      mode: 'shared-context',
+      context: sharedCtx,
+      browserOptions: mutableSharedBrowserOpts,
+      actorOptions: mutableSharedActorOpts,
+    });
+    mutableSharedBrowserOpts.apiKey = 'MUTATED_AFTER_CTOR';
+    mutableSharedActorOpts.alice.headers['x-actor-auth'] = 'MUTATED_HEADER';
+    assertZeroCanaryLeak(sharedPool, 'ActorSessionPool (shared-context, before acquire)');
+    const sharedAlice = await sharedPool.acquire('alice');
+    assertZeroCanaryLeak(sharedPool, 'ActorSessionPool (shared-context, after acquire)');
+    assertZeroCanaryLeak(sharedAlice.browser, 'ActorSessionPool (shared-context) -> alice browser');
+    await sharedPool.close();
+
+    // 9c. isolated-context mode (before & after dynamic acquire + defensive copy verification)
+    const receivedContextOptions = [];
+    const stubBrowser = {
+      newContext: async opts => {
+        receivedContextOptions.push(opts);
+        return makeStubContext();
+      },
+    };
+    const mutableCtxOpts = {
+      ...poolContextOptions,
+      extraHTTPHeaders: { ...poolContextOptions.extraHTTPHeaders },
+      httpCredentials: { ...poolContextOptions.httpCredentials },
+    };
+    const mutableActorCtxOpts = {
+      bob: {
+        ...poolActorContextOptions.bob,
+        extraHTTPHeaders: { ...poolActorContextOptions.bob.extraHTTPHeaders },
+        httpCredentials: { ...poolActorContextOptions.bob.httpCredentials },
+      },
+    };
+    const isolatedPool = new ActorSessionPool({
+      mode: 'isolated-context',
+      browser: stubBrowser,
+      browserOptions: poolBrowserOptions,
+      actorOptions: poolActorOptions,
+      contextOptions: mutableCtxOpts,
+      actorContextOptions: mutableActorCtxOpts,
+    });
+    mutableCtxOpts.httpCredentials.password = 'MUTATED_PASSWORD';
+    mutableActorCtxOpts.bob.extraHTTPHeaders['x-bob-extra'] = 'MUTATED_EXTRA';
+    assertZeroCanaryLeak(isolatedPool, 'ActorSessionPool (isolated-context, before acquire)');
+    const isolatedBob = await isolatedPool.acquire('bob');
+    assertZeroCanaryLeak(isolatedPool, 'ActorSessionPool (isolated-context, after acquire)');
+    assertZeroCanaryLeak(isolatedBob.browser, 'ActorSessionPool (isolated-context) -> bob browser');
+    assert.equal(receivedContextOptions.length, 1);
+    assert.equal(receivedContextOptions[0].extraHTTPHeaders['x-bob-extra'], canaries.extraHeaderVal);
+    assert.equal(receivedContextOptions[0].httpCredentials.password, canaries.httpPassword);
+    await isolatedPool.close();
+
+    // 9d. fixed mode
+    const fixedPool = new ActorSessionPool({
+      mode: 'fixed',
+      actors: { alice: makeStubPage(), bob: makeStubPage() },
+      browserOptions: poolBrowserOptions,
+      actorOptions: poolActorOptions,
+    });
+    assertZeroCanaryLeak(fixedPool, 'ActorSessionPool (fixed)');
+    assertZeroCanaryLeak(fixedPool.get('alice').browser, 'ActorSessionPool (fixed) -> alice browser');
+    assertZeroCanaryLeak(fixedPool.get('bob').browser, 'ActorSessionPool (fixed) -> bob browser');
+    await fixedPool.close();
   });
 
-  test('OpenAIDecisionEngine rejects non-loopback plaintext HTTP when apiKey, userinfo, query, or custom headers are present', () => {
+  test('OpenAIDecisionEngine and JevDecisionEngine reject non-loopback plaintext HTTP when apiKey, userinfo, query, or custom headers are present', () => {
     assert.throws(
       () => new OpenAIDecisionEngine({ baseURL: 'http://remote.example/v1', apiKey: 'sk-test', model: 'm' }),
       { code: 'CONFIG' },
@@ -357,6 +495,36 @@ describe('Client endpoint, trace redaction, and secret encapsulation rails', () 
     // Loopback HTTP with custom headers or apiKey and remote HTTPS with custom headers remain allowed.
     assert.doesNotThrow(() => new OpenAIDecisionEngine({ baseURL: 'http://127.0.0.1:8765/v1', headers: { authorization: 'Bearer tok' }, model: 'm' }));
     assert.doesNotThrow(() => new OpenAIDecisionEngine({ baseURL: 'https://remote.example/v1', headers: { authorization: 'Bearer tok' }, model: 'm' }));
+
+    // JevDecisionEngine enforces the same HTTPS/loopback guard for apiKey, userinfo, query, and custom headers.
+    assert.throws(
+      () => new JevDecisionEngine({ baseURL: 'http://remote.example', apiKey: 'sk-test' }),
+      { code: 'CONFIG' },
+      'JevDecisionEngine must reject non-loopback http:// with apiKey',
+    );
+    assert.throws(
+      () => new JevDecisionEngine({ baseURL: 'http://remote.example', headers: { authorization: 'Bearer tok' } }),
+      { code: 'CONFIG' },
+      'JevDecisionEngine must reject non-loopback http:// with custom auth header',
+    );
+    assert.throws(
+      () => new JevDecisionEngine({ baseURL: 'http://remote.example', headers: { 'x-custom': '1' } }),
+      { code: 'CONFIG' },
+      'JevDecisionEngine must reject non-loopback http:// with any custom header',
+    );
+    assert.throws(
+      () => new JevDecisionEngine({ baseURL: 'http://user:pass@remote.example' }),
+      { code: 'CONFIG' },
+      'JevDecisionEngine must reject http:// with URL userinfo',
+    );
+    assert.throws(
+      () => new JevDecisionEngine({ baseURL: 'http://remote.example?key=secret' }),
+      { code: 'CONFIG' },
+      'JevDecisionEngine must reject http:// with URL query parameters',
+    );
+    assert.doesNotThrow(() => new JevDecisionEngine({ baseURL: 'http://127.0.0.1:8765', headers: { authorization: 'Bearer tok' } }));
+    assert.doesNotThrow(() => new JevDecisionEngine({ baseURL: 'https://remote.example', headers: { authorization: 'Bearer tok' } }));
+    assert.doesNotThrow(() => new JevDecisionEngine({ baseURL: 'http://remote.example', headers: {} }));
   });
 
 });

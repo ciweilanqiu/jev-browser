@@ -4,11 +4,14 @@ import { transitiveClosure } from './source-scanner.mjs';
 export const PURE_LEAF_AND_LAB_MODULES = [
   'src/types.ts',
   'src/errors.ts',
+  'src/ip-classifier.ts',
+  'src/url-identity.ts',
   'src/url-policy.ts',
   'src/safety-policy.ts',
   'src/safety-policy-core.ts',
   'src/redact.ts',
   'src/compact.ts',
+  'src/mcp-format.ts',
   'src/cache-key.ts',
   'src/gpu-lab.ts',
   'src/gpu-lab/launch.ts',
@@ -98,13 +101,58 @@ export function checkDomBundlePurity(importGraph, allowlist = new Set()) {
   return violations;
 }
 
-export function checkLayerBoundaries(importGraph, leafModules = PURE_LEAF_AND_LAB_MODULES) {
+const PLAYWRIGHT_TEST_RE = /^(?:@playwright\/test|playwright\/test)(?:\/|$)/;
+const OPTIONAL_SDK_RE = /^@typesafe-ai\/sdk(?:\/|$)/;
+
+export function checkLayerBoundaries(importGraph, leafModules = PURE_LEAF_AND_LAB_MODULES, allowlist = new Set()) {
   const violations = [];
   for (const mod of leafModules) {
     const closure = transitiveClosure(importGraph.runtime, mod);
+    for (const unresolved of unresolvedInClosure(importGraph, closure, allowlist)) {
+      violations.push(`${mod} transitively reaches unresolved dynamic import: ${unresolved}`);
+    }
     closure.delete(mod);
     for (const dep of closure) {
       if (ORCHESTRATION_LAYERS.has(dep)) violations.push(`${mod} ->* ${dep}`);
+    }
+  }
+  return violations;
+}
+
+export function checkTraceIsolation(importGraph, traceEntries, allowlist = new Set()) {
+  const entries =
+    traceEntries ??
+    [...importGraph.all.keys()].filter(file => file === 'src/trace.ts' || file.startsWith('src/trace/'));
+  const violations = [];
+  for (const entry of entries) {
+    const closure = transitiveClosure(importGraph.all, entry);
+    for (const dep of closure) {
+      if (PLAYWRIGHT_TEST_RE.test(dep)) {
+        violations.push(`${entry} transitively reaches forbidden test runner ${dep}`);
+      }
+    }
+    for (const unresolved of unresolvedInClosure(importGraph, closure, allowlist)) {
+      violations.push(`${entry} transitively reaches unresolved dynamic import: ${unresolved}`);
+    }
+  }
+  return violations;
+}
+
+export function checkOptionalSdkIsolation(srcGraph, dtsGraph) {
+  const violations = [];
+  for (const [file, deps] of srcGraph.all.entries()) {
+    if (file === 'src/decision.ts') continue;
+    for (const dep of deps) {
+      if (OPTIONAL_SDK_RE.test(dep)) {
+        violations.push(`Only src/decision.ts may import optional SDK (${file} -> ${dep})`);
+      }
+    }
+  }
+  for (const [file, deps] of dtsGraph.all.entries()) {
+    for (const dep of deps) {
+      if (OPTIONAL_SDK_RE.test(dep)) {
+        violations.push(`Emitted declaration must not reference optional SDK (${file} -> ${dep})`);
+      }
     }
   }
   return violations;
@@ -115,9 +163,15 @@ export const REDACTION_REQUIRED_CALLERS = [
   'src/report.ts',
   'src/trajectory.ts',
   'src/mcp.ts',
+  'src/stdio.ts',
+  'src/mcp-format.ts',
   'src/node-stores.ts',
   'src/sqlite-store.ts',
   'src/cache-key.ts',
+  'src/errors.ts',
+  'src/codegen.ts',
+  'src/session-worker.ts',
+  'src/trace/runner.ts',
 ];
 
 export function checkRedactionWiring(importGraph, requiredCallers = REDACTION_REQUIRED_CALLERS) {
@@ -133,6 +187,30 @@ export function checkRedactionWiring(importGraph, requiredCallers = REDACTION_RE
   for (const dep of redactDeps) {
     if (isNodeBuiltin(dep)) violations.push(`src/redact.ts must remain pure leaf without Node builtin ${dep}`);
     if (ORCHESTRATION_LAYERS.has(dep)) violations.push(`src/redact.ts must not import orchestration module ${dep}`);
+  }
+  return violations;
+}
+
+export function checkNodeEntrypointRuntimeWiring(importGraph, exportsMap) {
+  const violations = [];
+  if (!exportsMap || typeof exportsMap !== 'object') {
+    return ['package.json#exports must be an object'];
+  }
+  for (const [subpath, target] of Object.entries(exportsMap)) {
+    if (subpath === './workers') continue;
+    const importPath = typeof target === 'string' ? target : target?.import;
+    if (typeof importPath !== 'string') continue;
+    const normalized = importPath.replace(/^\.\//, '');
+    const match = /^dist\/(.+)\.js$/.exec(normalized);
+    if (!match) continue;
+    const srcEntry = `src/${match[1]}.ts`;
+    if (srcEntry === 'src/workers.ts') continue;
+    const closure = transitiveClosure(importGraph.runtime, srcEntry);
+    if (closure.has('src/browser.ts') && !closure.has('src/browser/node-runtime.ts')) {
+      violations.push(
+        `${subpath} (${srcEntry}) transitively reaches src/browser.ts without src/browser/node-runtime.ts`,
+      );
+    }
   }
   return violations;
 }
@@ -186,4 +264,74 @@ export function checkCommandContracts(schemas, descriptions) {
     }
   }
   return violations;
+}
+
+const DOM_GLOBAL_KEY_RE = /__jevDomV1/;
+const DOM_GLOBAL_ACCESS_RE = /(?:globalThis|window|self|document)\s*(?:\.\s*JevDOM\b|\[\s*['"`]JevDOM['"`]\s*\])/;
+const DOM_GLOBAL_DEFINE_RE = /Object\.defineProperty\(\s*(?:globalThis|window|self|document)\s*,\s*['"`](?:__jevDomV1|JevDOM)['"`]/;
+
+export function checkDomRuntimeIsolation(filesWithSources) {
+  const violations = [];
+  for (const [file, source] of filesWithSources) {
+    if (DOM_GLOBAL_KEY_RE.test(source)) {
+      violations.push(`${file} must not reference main-world global __jevDomV1`);
+    }
+    if (DOM_GLOBAL_ACCESS_RE.test(source)) {
+      violations.push(`${file} must not attach or read JevDOM on globalThis/window/self/document`);
+    }
+    if (DOM_GLOBAL_DEFINE_RE.test(source)) {
+      violations.push(`${file} must not define JevDOM/__jevDomV1 on globalThis/window/self/document`);
+    }
+  }
+  return violations;
+}
+
+const HARDCODED_CONTENTEDITABLE_SELECTOR_RE =
+  /\[\s*contenteditable\s*=\s*(?:['"]?true['"]?|['"]?plaintext-only['"]?)\s*\]/i;
+
+export function checkContentEditableSelectors(filesWithSources) {
+  const violations = [];
+  for (const [file, source] of filesWithSources) {
+    if (HARDCODED_CONTENTEDITABLE_SELECTOR_RE.test(source)) {
+      violations.push(
+        `${file} must not hardcode [contenteditable="true"] or [contenteditable="plaintext-only"] selectors; use isContentEditable`,
+      );
+    }
+  }
+  return violations;
+}
+
+export function findUndescribedSchemaProperties(rootPath, schema) {
+  const undescribed = [];
+  const walk = (node, currentPath) => {
+    if (!node || typeof node !== 'object') return;
+    if (node.properties && typeof node.properties === 'object' && !Array.isArray(node.properties)) {
+      for (const [key, propSchema] of Object.entries(node.properties)) {
+        const propPath = `${currentPath}.${key}`;
+        if (!propSchema || typeof propSchema !== 'object' || typeof propSchema.description !== 'string' || !propSchema.description.trim()) {
+          undescribed.push(propPath);
+        }
+        walk(propSchema, propPath);
+      }
+    }
+    if (node.items && typeof node.items === 'object') {
+      if (Array.isArray(node.items)) {
+        for (const [index, itemSchema] of node.items.entries()) walk(itemSchema, `${currentPath}[${index}]`);
+      } else {
+        walk(node.items, `${currentPath}[]`);
+      }
+    }
+    if (node.additionalProperties && typeof node.additionalProperties === 'object' && !Array.isArray(node.additionalProperties)) {
+      walk(node.additionalProperties, `${currentPath}.*`);
+    }
+    for (const combinator of ['anyOf', 'oneOf', 'allOf']) {
+      if (Array.isArray(node[combinator])) {
+        for (const [index, branch] of node[combinator].entries()) {
+          walk(branch, `${currentPath}.${combinator}[${index}]`);
+        }
+      }
+    }
+  };
+  walk(schema, rootPath);
+  return undescribed;
 }

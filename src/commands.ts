@@ -1,10 +1,11 @@
 import { z } from 'zod';
 import type { JevBrowser } from './browser.js';
 import type { DecisionRequest } from './decision.js';
-import { BrowserError, publicError } from './errors.js';
+import { BrowserError, publicError, type PublicError } from './errors.js';
 import { requireCapability, type Capability } from './capabilities.js';
 import { formatCompactDiff, formatCompactFindResults, formatCompactSnapshot } from './compact.js';
 import { nativeSchemas, nativeReadOnly, type NativeCommand, type NativeName } from './native-schemas.js';
+import { redactString } from './redact.js';
 import { captureSchema, invalidScreenRequest, screenSchema } from './screen.js';
 
 // Node timers overflow above 2147483647 ms; the CLI applies the same bound to its integer options.
@@ -24,7 +25,7 @@ const instruction = z.string().trim().min(1);
 const values = z.record(z.string().min(1), z.string()).optional().describe('Named literal inputs, referred to by name in instruction. Values are withheld from Jev.');
 const runValues = z.record(z.string(),z.json()).optional();
 const fieldType = z.enum(['string', 'number', 'boolean']);
-const field = z.union([fieldType, z.object({ type: fieldType, description: z.string().optional().describe('Field meaning, sent to Jev.'), nullable: z.boolean().optional().describe('Allow null.') }).strict()]);
+const field = z.union([fieldType, z.object({ type: fieldType.describe('Scalar field type: string, number, or boolean.'), description: z.string().optional().describe('Field meaning, sent to Jev.'), nullable: z.boolean().optional().describe('Allow null.') }).strict()]);
 const confidence = z.number().min(0).max(1).optional();
 const minConfidence = confidence.describe('Required decision confidence (default 0.8).');
 const minSourceConfidence = confidence.describe('Required source-binding confidence (default minConfidence).');
@@ -145,6 +146,24 @@ export const commandSchemas = {
 };
 export type CommandName = keyof typeof commandSchemas;
 export type Command = { [K in CommandName]: { command: K } & z.output<(typeof commandSchemas)[K]> }[CommandName];
+export interface BatchStepResult {
+  index: number;
+  command: string;
+  ok: boolean;
+  result?: unknown;
+  error?: PublicError;
+}
+export interface BatchExecuteResult {
+  status: 'complete' | 'partial' | 'failed';
+  total: number;
+  succeeded: number;
+  failed: number;
+  stoppedEarly: boolean;
+  aborted: boolean;
+  abortReason?: PublicError;
+  durationMs: number;
+  results: BatchStepResult[];
+}
 export const commandDescriptions: Record<CommandName, string> = {
   screen: 'Observe viewport pixels or send one physical input. Start with action look. click, move, drag, scroll, type, press, back, forward and reload require the latest observationId; field descriptions state each action\'s arguments. Rejected requests keep that observationId usable; after failed captures, back, forward or reload can recover without one. Returns fresh images, real timestamps and whether the main frame navigated, never DOM, selectors, labels or URL metadata.',
   screen_decide: 'Opt-in, needs --vision-base-url and --vision-model. Capture the viewport once, have the configured image endpoint describe it, and answer the questions with Jev from that description only. Sends no input. Returns decision, the description with provenance, and evidence.observationId, which is the current screen observation. Descriptions can be wrong; never proof of a saved result.',
@@ -185,7 +204,7 @@ export const commandDescriptions: Record<CommandName, string> = {
   check: 'Set the checked state of a checkbox, radio button, or switch control. No model call.',
   type: 'Fill or type literal text into a snapshot ref or selector. submit presses Enter.',
   fill_form: 'Fill several explicit fields using refs or selectors, without a model call.',
-  wait_for: 'Wait for text visibility/disappearance, a selector state, or a bounded delay in seconds. No model call.',
+  wait_for: 'Wait for text visibility/disappearance, a selector state across attached frames (or a specific frame index), or a bounded delay in seconds. No model call.',
   tabs: 'List, open, select or close tabs. The session always has a selected Page.',
   frames: 'List the frames currently attached to the selected tab with index, name, URL, and title. No model call.',
   handle_dialog: 'Accept or dismiss a pending alert/confirm/prompt dialog. A prompt can receive promptText.',
@@ -210,13 +229,37 @@ export const commandDescriptions: Record<CommandName, string> = {
 export function commandReadOnly(name: CommandName): boolean {
   return ['screen_decide', 'snapshot', 'snapshot_diff', 'find_elements', 'diagnose', 'read', 'gpu_info', 'canvas_inspect', 'design_audit', 'perf_audit', 'observe', 'extract', 'semantic_locate', 'semantic_locate_batch', 'semantic_compare', 'semantic_assert', 'semantic_compare_batch', 'semantic_assert_batch', 'screenshot'].includes(name) || nativeReadOnly.has(name as NativeName);
 }
+const MAX_VALIDATION_ISSUES = 8;
+const MAX_ISSUE_PATH_CHARS = 120;
+const MAX_ISSUE_MESSAGE_CHARS = 200;
+const MAX_ERROR_MESSAGE_CHARS = 600;
+
+function clip(value: string, maxChars: number): string {
+  return value.length > maxChars ? `${value.slice(0, maxChars - 1)}…` : value;
+}
+
+function invalidCommandArguments(
+  name: CommandName,
+  issues: readonly { path: readonly PropertyKey[]; message: string }[],
+): BrowserError {
+  const bounded = issues.slice(0, MAX_VALIDATION_ISSUES).map(issue => ({
+    path: clip(redactString(issue.path.map(String).join('.') || 'request'), MAX_ISSUE_PATH_CHARS),
+    message: clip(redactString(issue.message.replace(/\s+/g, ' ').trim()), MAX_ISSUE_MESSAGE_CHARS),
+  }));
+  const summary = bounded.map(item => `${item.path}: ${item.message.replace(/\.$/, '')}`).join('; ');
+  const extra = issues.length > bounded.length ? `; +${issues.length - bounded.length} more` : '';
+  const error = new BrowserError('INVALID_ARGUMENT', clip(`Invalid arguments for ${name}: ${summary}${extra}.`, MAX_ERROR_MESSAGE_CHARS));
+  error.details = { command: name, issues: bounded };
+  return error;
+}
+
 export function parseCommand(input: unknown): Command {
   if (typeof input !== 'object' || input === null || !('command' in input) || typeof input.command !== 'string' || !Object.hasOwn(commandSchemas, input.command))
     throw new BrowserError('INVALID_ARGUMENT', 'Unknown or missing browser command.');
   const { command, ...args } = input;
   const name = command as CommandName;
   const parsed = commandSchemas[name].safeParse(args);
-  if (!parsed.success) throw name === 'screen' ? invalidScreenRequest(args, parsed.error.issues) : new BrowserError('INVALID_ARGUMENT', `Invalid arguments for ${name}. See --help or the tool input schema.`);
+  if (!parsed.success) throw name === 'screen' ? invalidScreenRequest(args, parsed.error.issues) : invalidCommandArguments(name, parsed.error.issues);
   return { command: name, ...parsed.data } as Command;
 }
 export async function executeCommand(browser: JevBrowser, request: Command, signal?: AbortSignal, capabilities?: readonly Capability[]): Promise<object> {
@@ -225,7 +268,7 @@ export async function executeCommand(browser: JevBrowser, request: Command, sign
     try { await browser.recordScreenDenied(request.command); } catch { /* Recording cannot authorize a forbidden command. */ }
     throw new BrowserError('SCREEN_ONLY', 'This session accepts only screen operations and close.');
   }
-  const options = { signal, ...('scope' in request ? { scope: request.scope } : {}), ...(request.command==='act'||request.command==='observe'?{values:request.values}:{}),
+  const options = { signal, ...('timeoutMs' in request && request.timeoutMs !== undefined ? { timeoutMs: request.timeoutMs } : {}), ...('scope' in request ? { scope: request.scope } : {}), ...(request.command==='act'||request.command==='observe'?{values:request.values}:{}),
     ...Object.fromEntries(observationKeys.flatMap(key => key in request && (request as Record<string, unknown>)[key] !== undefined ? [[key, (request as Record<string, unknown>)[key]]] : [])) };
   switch (request.command) {
     case 'screen': { const { command, ...screen } = request; return browser.screen(screen, { signal }); }
@@ -260,13 +303,26 @@ export async function executeCommand(browser: JevBrowser, request: Command, sign
     }
     case 'batch_execute': {
       const started = performance.now();
+      const batchTimeout = request.timeoutMs;
+      const batchDeadline = batchTimeout !== undefined ? started + batchTimeout : undefined;
+      const batchSignal = batchTimeout !== undefined
+        ? (signal ? AbortSignal.any([signal, AbortSignal.timeout(batchTimeout)]) : AbortSignal.timeout(batchTimeout))
+        : signal;
       const stopOnFirstError = request.stopOnFirstError !== false;
-      const results: Array<{ index: number; command: string; ok: boolean; result?: unknown; error?: unknown }> = [];
+      const results: BatchStepResult[] = [];
       let succeeded = 0;
       let failed = 0;
       let stoppedEarly = false;
+      let aborted = false;
+      let abortReason: PublicError | undefined;
       for (let i = 0; i < request.steps.length; i++) {
-        signal?.throwIfAborted();
+        const remainingMs = batchDeadline !== undefined ? Math.max(0, Math.floor(batchDeadline - performance.now())) : undefined;
+        if (batchSignal?.aborted || (remainingMs !== undefined && remainingMs <= 0)) {
+          aborted = true;
+          abortReason = publicError(batchSignal?.aborted ? batchSignal.reason : new BrowserError('TIMEOUT', 'The batch_execute operation timed out.'));
+          stoppedEarly = true;
+          break;
+        }
         const step = request.steps[i]!;
         const stepName = step.command.startsWith('browser_') ? step.command.slice('browser_'.length) : step.command;
         if (stepName === 'batch_execute') {
@@ -278,24 +334,49 @@ export async function executeCommand(browser: JevBrowser, request: Command, sign
         try {
           const parsedStep = parseCommand({ ...(step.args ?? {}), command: stepName });
           if (!browser.screenOnly) requireCapability(capabilities, parsedStep.command);
-          const stepResult = await executeCommand(browser, parsedStep, signal, capabilities);
+          const hasStepTimeout = 'timeoutMs' in parsedStep && parsedStep.timeoutMs !== undefined;
+          const effectiveTimeout = hasStepTimeout
+            ? (remainingMs !== undefined ? Math.min(parsedStep.timeoutMs!, remainingMs) : parsedStep.timeoutMs!)
+            : undefined;
+          const stepSignal = effectiveTimeout !== undefined
+            ? (batchSignal ? AbortSignal.any([batchSignal, AbortSignal.timeout(effectiveTimeout)]) : AbortSignal.timeout(effectiveTimeout))
+            : batchSignal;
+          const effectiveStep = hasStepTimeout && effectiveTimeout !== parsedStep.timeoutMs
+            ? ({ ...parsedStep, timeoutMs: effectiveTimeout } as Command)
+            : parsedStep;
+          const stepResult = await executeCommand(browser, effectiveStep, stepSignal, capabilities);
           succeeded++;
           results.push({ index: i, command: parsedStep.command, ok: true, result: stepResult });
         } catch (error) {
           failed++;
           results.push({ index: i, command: stepName, ok: false, error: publicError(error) });
+          if (batchSignal?.aborted) {
+            aborted = true;
+            abortReason = publicError(batchSignal.reason);
+            stoppedEarly = i < request.steps.length - 1;
+            break;
+          }
           if (stopOnFirstError) { stoppedEarly = i < request.steps.length - 1; break; }
         }
       }
-      return {
-        status: failed === 0 ? 'complete' : 'partial',
+      const status: BatchExecuteResult['status'] =
+        failed === 0 && !aborted
+          ? 'complete'
+          : succeeded === 0
+            ? 'failed'
+            : 'partial';
+      const batchResult: BatchExecuteResult = {
+        status,
         total: request.steps.length,
         succeeded,
         failed,
         stoppedEarly,
+        aborted,
+        ...(abortReason ? { abortReason } : {}),
         durationMs: Math.round(performance.now() - started),
         results,
       };
+      return batchResult;
     }
     case 'observe': return { plan: await browser.observe(request.instruction, options) };
     case 'act': return browser.act(request.planId ? { id: request.planId } : request.instruction!, options);

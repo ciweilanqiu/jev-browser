@@ -2,12 +2,12 @@ import { version } from './version.js';
 import { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import type { JevBrowser } from './browser.js';
-import { commandSchemas, commandDescriptions, commandReadOnly, executeCommand, parseCommand, type Command, type CommandName } from './commands.js';
+import { commandSchemas, commandDescriptions, commandReadOnly, executeCommand, parseCommand, type BatchExecuteResult, type Command, type CommandName } from './commands.js';
 import { BrowserError, publicError } from './errors.js';
 import { capabilityEnabled, requireCapability, type Capability } from './capabilities.js';
-import type { ScreenResult } from './screen.js';
 import { screenToolSchema } from './screen-tool.js';
 import { redactSecrets } from './redact.js';
+import { formatMcpResult } from './mcp-format.js';
 
 export type ToolProfile = 'full' | 'compact' | 'minimal';
 
@@ -29,6 +29,8 @@ const MINIMAL_CORE_TOOLS: readonly CommandName[] = ['close'];
 const toolsCatalogSchema = z.object({
   query: z.string().min(1).optional().describe('Optional case-insensitive filter matched against command name or description.'),
   category: z.enum(['all', 'read', 'write']).optional().describe('Filter by all, read (read-only), or write (mutating) commands (default all).'),
+  command: z.string().trim().min(1).optional().describe('Optional exact command name (with or without browser_ prefix) to inspect; implies includeSchema: true.'),
+  includeSchema: z.boolean().optional().describe('Include each command\'s JSON Schema inputSchema (default false for list calls; automatically true when command is specified).'),
 }).strict();
 
 const gatewayCallSchema = z.object({
@@ -50,6 +52,7 @@ export function createMcpServer(
     vision?: boolean;
     toolProfile?: ToolProfile;
     redact?: boolean;
+    structuredContent?: boolean;
   } = {},
 ): McpServer {
   const server = new McpServer({ name: 'jev-browser', version });
@@ -57,6 +60,7 @@ export function createMcpServer(
   // browser_screen_decide is listed only when an image endpoint is configured; for a lazy factory, `vision` says so.
   const vision = typeof browser === 'function' ? options.vision === true : browser.hasVision;
   const redact = options.redact !== false;
+  const structuredContent = options.structuredContent !== false;
   const toolProfile: ToolProfile = screenOnly ? 'full' : (options.toolProfile ?? 'full');
   let started = typeof browser !== 'function';
   const enabledNames: CommandName[] = (
@@ -84,38 +88,10 @@ export function createMcpServer(
     } finally { release(); }
   };
 
-  const formatResult = (name: CommandName, result: object) => {
-    if (name === 'screen') {
-      const screen = result as ScreenResult;
-      const rawMetadata = { ...screen, frames: screen.frames.map(({ data, path, ...frame }) => frame) };
-      const metadata = redact ? redactSecrets(rawMetadata) : rawMetadata;
-      return {
-        content: [
-          { type: 'text' as const, text: JSON.stringify(metadata) },
-          ...screen.frames.map(frame => ({ type: 'image' as const, data: frame.data, mimeType: frame.mimeType })),
-        ],
-        structuredContent: metadata,
-      };
-    }
-    if (name === 'screenshot' || name === 'take_screenshot') {
-      const image = result as { data?: string; mimeType: string; path?: string; unchanged?: boolean; hash?: string; annotations?: unknown[] };
-      if (image.unchanged === true || !image.data) {
-        const meta = redact ? redactSecrets(image) : image;
-        return { content: [{ type: 'text' as const, text: JSON.stringify(meta) }], structuredContent: meta as Record<string, unknown> };
-      }
-      const meta: Record<string, unknown> = {};
-      if (image.path) meta.path = image.path;
-      if (image.hash) meta.hash = image.hash;
-      if (image.annotations) meta.annotations = redact ? redactSecrets(image.annotations) : image.annotations;
-      return {
-        content: [
-          { type: 'image' as const, data: image.data, mimeType: image.mimeType },
-          ...(Object.keys(meta).length ? [{ type: 'text' as const, text: JSON.stringify(meta) }] : []),
-        ],
-      };
-    }
-    const safe = redact ? redactSecrets(result) : result;
-    return { content: [{ type: 'text' as const, text: JSON.stringify(safe) }], structuredContent: safe as Record<string, unknown> };
+  const formatResult = (name: string, result: object) => {
+    const formatted = formatMcpResult(name, result, { redact, structuredContent });
+    const isError = name === 'batch_execute' && (result as BatchExecuteResult).status === 'failed';
+    return isError ? { isError: true, ...formatted } : formatted;
   };
 
   const invokeCommand = async (name: CommandName, args: unknown, mcpSignal: AbortSignal) => {
@@ -173,25 +149,33 @@ export function createMcpServer(
 
   if (toolProfile !== 'full') {
     server.registerTool('browser_tools', {
-      description: 'List or search all enabled browser commands available through browser_query (read-only) and browser_execute (all commands). Use this to discover commands omitted from compact/minimal startup profiles.',
+      description: 'List, search, or inspect schemas for enabled browser commands available through browser_query (read-only) and browser_execute (all commands). Pass command (or includeSchema: true) to retrieve input JSON Schemas on demand.',
       inputSchema: toolsCatalogSchema,
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     }, async (args) => {
       try {
         const parsed = toolsCatalogSchema.parse(args);
+        const requestedCommand = parsed.command
+          ? (parsed.command.startsWith('browser_') ? parsed.command.slice('browser_'.length) : parsed.command)
+          : undefined;
+        const includeSchema = parsed.includeSchema ?? Boolean(requestedCommand);
         const q = parsed.query?.trim().toLowerCase();
         const category = parsed.category ?? 'all';
-        const tools = enabledNames
-          .map(name => ({
-            command: name,
-            readOnly: commandReadOnly(name),
-            directTool: directNames.includes(name) ? `browser_${name}` : undefined,
-            description: commandDescriptions[name],
-          }))
-          .filter(item => category === 'all' || (category === 'read' ? item.readOnly : !item.readOnly))
-          .filter(item => !q || item.command.toLowerCase().includes(q) || item.description.toLowerCase().includes(q));
+        const matched = enabledNames
+          .filter(name => !requestedCommand || name === requestedCommand)
+          .filter(name => category === 'all' || (category === 'read' ? commandReadOnly(name) : !commandReadOnly(name)))
+          .filter(name => !q || name.toLowerCase().includes(q) || commandDescriptions[name].toLowerCase().includes(q));
+        const tools = matched.map(name => ({
+          command: name,
+          readOnly: commandReadOnly(name),
+          directTool: directNames.includes(name) ? `browser_${name}` : undefined,
+          description: commandDescriptions[name],
+          ...(includeSchema
+            ? { inputSchema: z.toJSONSchema(name === 'screen' ? screenToolSchema : commandSchemas[name], { io: 'input' }) }
+            : {}),
+        }));
         const payload = { profile: toolProfile, total: tools.length, tools };
-        return { content: [{ type: 'text' as const, text: JSON.stringify(payload) }], structuredContent: payload };
+        return formatResult('tools', payload);
       } catch (error) {
         return formatError(error);
       }

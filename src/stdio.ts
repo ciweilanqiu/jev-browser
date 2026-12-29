@@ -4,11 +4,29 @@ import { installNodeRuntime } from './browser/node-runtime.js';
 installNodeRuntime();
 import { createMcpServer, type ToolProfile } from './mcp.js';
 import { BrowserError, publicError } from './errors.js';
+import { redactSecrets } from './redact.js';
 import type { BrowserLaunchOptions } from './types.js';
 import type { Capability } from './capabilities.js';
 
+/** Write a single redacted JSON error line to stderr for MCP stdio startup, transport, and shutdown failures. */
+export function reportStdioError(error: unknown): void {
+  process.stderr.write(`${JSON.stringify(redactSecrets(publicError(error)))}\n`);
+}
+
+/** Reject stray positional arguments in MCP mode and guide callers to pass --url. */
+export function assertNoMcpPositionals(positionals: readonly string[]): void {
+  if (!positionals.length) return;
+  const hint = positionals.length === 1
+    ? ` Pass --url ${positionals[0]} to open an initial page.`
+    : ' Pass --url URL to open an initial page.';
+  throw new BrowserError(
+    'INVALID_ARGUMENT',
+    `Unexpected positional argument(s) in MCP mode: ${positionals.join(' ')}.${hint}`,
+  );
+}
+
 /** The official SDK owns transport and protocol; browser launch is lazy. */
-export function startMcpStdio(options: BrowserLaunchOptions = {}, initialURL?: string, capabilities?: readonly Capability[], toolProfile?: ToolProfile): void {
+export function startMcpStdio(options: BrowserLaunchOptions = {}, initialURL?: string, capabilities?: readonly Capability[], toolProfile?: ToolProfile, structuredContent?: boolean): void {
   let browser: Promise<JevBrowser> | undefined;
   let ownedBrowser: JevBrowser | undefined;
   let closing = false;
@@ -42,9 +60,9 @@ export function startMcpStdio(options: BrowserLaunchOptions = {}, initialURL?: s
     // Startup may still be launching; its continuation observes closing before navigation.
     await browser?.catch(() => undefined);
   };
-  const report = (error: unknown) => { process.stderr.write(`${JSON.stringify(publicError(error))}\n`); };
+  const report = (error: unknown) => { reportStdioError(error); };
   const handle = serveStdio(() => {
-    const server = createMcpServer(getBrowser, { screenOnly: options.screenOnly, capabilities, vision: options.vision !== undefined, toolProfile });
+    const server = createMcpServer(getBrowser, { screenOnly: options.screenOnly, capabilities, vision: options.vision !== undefined, toolProfile, structuredContent });
     server.server.onclose = () => { void closeBrowser().catch(report); };
     return server;
   }, { onerror: report });

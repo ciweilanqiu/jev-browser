@@ -9,9 +9,9 @@ import { installNodeRuntime } from './browser/node-runtime.js';
 installNodeRuntime();
 import { parseCommand, executeCommand, commandSchemas } from './commands.js';
 import { BrowserError, publicError } from './errors.js';
-import { startMcpStdio } from './stdio.js';
+import { assertNoMcpPositionals, reportStdioError, startMcpStdio } from './stdio.js';
 import { openSession, sendSession, listSessions, hasSession } from './sessions.js';
-import { parseCLI, commandFromCLI, positive, readJSON } from './cli-options.js';
+import { parseCLI, commandFromCLI, positive, readJSON, isMcpCommand } from './cli-options.js';
 import { installBrowser } from './install.js';
 import { capabilityNames, requireCapability } from './capabilities.js';
 import { version } from './version.js';
@@ -33,7 +33,8 @@ const help = `jev-browser — grounded Jev decisions and native Playwright, one 
   jev-browser sessions                  List sessions for this working directory
   jev-browser session                   JSONL stdin commands, one browser
   jev-browser mcp                       Official MCP stdio server
-  jev-browser install [BROWSER]         Install the browser build the resolved playwright-core needs
+  jev-browser install [BROWSER] [--dry-run]
+                                        Install the browser build the resolved playwright-core needs (--dry-run previews)
   jev-browser skills get                Print the bundled SKILL.md agent guide
   jev-browser export-playwright FILE [KEY]
                                         Export a recorded trajectory (.sqlite/.json) to Playwright test code
@@ -56,6 +57,7 @@ Options:
                              Session defaults at open; per-call limits on observing commands
   --exclude CSS (repeatable)  Leave matching subtrees out of this command's observation
   --browser chromium|firefox|webkit  --headed
+  --dry-run                  With install: preview the browser installation without downloading
   --cdp-endpoint URL  --ws-endpoint URL  --user-data-dir DIR
   --storage-state FILE  --storage-state-ttl-ms N  --safety-policy-file FILE  --output-dir DIR
   --file-root DIR            Upload read root (repeatable); uploads are refused without one.
@@ -72,6 +74,7 @@ Options:
   --model NAME  --provider jev|openai  --base-url URL  --idle-timeout-ms N  --help  --version
   --trajectory-file FILE  --decision-cache-file FILE (.json or .sqlite/.db)
   --tool-profile full|compact|minimal  MCP startup tool catalog profile (default full)
+  --no-structured-content      Omit structuredContent from MCP tool responses to avoid payload duplication
   --block-resources LIST       Abort resource types for speed (image,font,media,stylesheet,other)
   --allowed-domains LIST       Allow navigation only to listed hosts (exact or *.domain.tld)
   --allow-unverified-redirects With --allowed-domains/--safety-policy-file on firefox/webkit only:
@@ -114,8 +117,16 @@ async function main(): Promise<void> {
     let records: TrajectoryRecord[] = [];
     if (isSqlitePath(file)) {
       const store = new SqliteTrajectoryStore(file);
-      try { records = wantedKey ? (await store.get(wantedKey) ? [await store.get(wantedKey) as TrajectoryRecord] : []) : await store.list(); }
-      finally { await store.close(); }
+      try {
+        if (wantedKey) {
+          const found = await store.get(wantedKey);
+          records = found ? [found] : [];
+        } else {
+          records = await store.list();
+        }
+      } finally {
+        await store.close();
+      }
     } else {
       const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, TrajectoryRecord>;
       records = wantedKey ? (raw[wantedKey] ? [raw[wantedKey]] : []) : Object.values(raw);
@@ -124,7 +135,17 @@ async function main(): Promise<void> {
     process.stdout.write(redactString(records.map(r => exportPlaywrightCode(r)).join('\n')));
     return;
   }
-  if (name === 'mcp') { startMcpStdio(options, values.url, capabilities, values['tool-profile'] as 'full' | 'compact' | 'minimal' | undefined); return; }
+  if (name === 'mcp') {
+    assertNoMcpPositionals(words);
+    startMcpStdio(
+      options,
+      values.url,
+      capabilities,
+      values['tool-profile'] as 'full' | 'compact' | 'minimal' | undefined,
+      values['no-structured-content'] ? false : undefined,
+    );
+    return;
+  }
   if (name === 'sessions') { await write({ ok: true, result: await listSessions() }); return; }
   if (name === 'open') {
     const result = await openSession(values.session ?? 'default', options, words[0] ?? values.url, positive(values['idle-timeout-ms'], '--idle-timeout-ms'), capabilities);
@@ -172,4 +193,11 @@ async function main(): Promise<void> {
     process.off('SIGINT', interrupt); process.off('SIGTERM', interrupt); await browser?.close();
   }
 }
-main().catch(async error => { process.exitCode = 1; await write({ ok: false, error: publicError(error) }); });
+main().catch(async error => {
+  process.exitCode = 1;
+  if (isMcpCommand()) {
+    reportStdioError(error);
+    return;
+  }
+  await write({ ok: false, error: publicError(error) });
+});
